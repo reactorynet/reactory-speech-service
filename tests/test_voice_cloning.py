@@ -12,6 +12,7 @@ exercised through the real ``ChatterboxEngine`` code path.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import threading
@@ -841,6 +842,137 @@ def test_the_provenance_endpoints_report_a_miss_with_the_safe_wording():
     )
     assert unknown_audio.status_code == 404
     assert unknown_audio.json()["status"] == "no record found"
+
+
+def _silent_flac(seconds: float, *, sample_rate: int = 48000, channels: int = 2) -> bytes:
+    """A long silent FLAC: tiny compressed, enormous decoded."""
+    buffer = io.BytesIO()
+    block = np.zeros((sample_rate * 10, channels), dtype=np.int16)
+    remaining = int(seconds * sample_rate)
+    with sf.SoundFile(
+        buffer, "w", sample_rate, channels, format="FLAC", subtype="PCM_16"
+    ) as handle:
+        while remaining > 0:
+            take = min(remaining, block.shape[0])
+            handle.write(block[:take])
+            remaining -= take
+    return buffer.getvalue()
+
+
+def _flac_claiming_huge_length() -> bytes:
+    """A valid 0.1 s FLAC whose STREAMINFO claims 2**36 - 1 frames."""
+    buffer = io.BytesIO()
+    sf.write(buffer, np.zeros(4800, dtype=np.int16), 48000, format="FLAC", subtype="PCM_16")
+    data = bytearray(buffer.getvalue())
+    assert data[:4] == b"fLaC" and data[4] & 0x7F == 0  # first block is STREAMINFO
+    # STREAMINFO starts at byte 8; total_samples is its 36 bits from bit 108.
+    data[21] |= 0x0F
+    data[22:26] = b"\xff\xff\xff\xff"
+    return bytes(data)
+
+
+def _forbid_whole_file_decode(monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("audio must be decoded in bounded blocks, never whole")
+
+    monkeypatch.setattr(sf, "read", refuse)
+
+
+def test_streamed_hash_matches_the_whole_array_digest_across_blocks(monkeypatch):
+    rng = np.random.default_rng(7)
+    stereo = rng.integers(-3000, 3000, size=(5000, 2)).astype(np.int16)
+    buffer = io.BytesIO()
+    sf.write(buffer, stereo, 24000, format="WAV", subtype="PCM_16")
+    audio = buffer.getvalue()
+    whole = hashlib.sha256(np.ascontiguousarray(stereo).tobytes()).hexdigest()
+
+    monkeypatch.setattr(provenance, "DECODE_BLOCK_SAMPLES", 999)  # many uneven blocks
+    _forbid_whole_file_decode(monkeypatch)
+
+    assert provenance.hash_pcm(audio) == (whole, 24000, 2)
+    assert provenance.audio_sha256(audio) == whole
+
+
+def test_a_header_claiming_a_huge_decoded_size_is_refused_before_decoding(monkeypatch):
+    claimed = _flac_claiming_huge_length()
+    assert len(claimed) < 4096
+    _forbid_whole_file_decode(monkeypatch)
+    reads: list[int] = []
+    real_read = sf.SoundFile.read
+
+    def counting_read(self, *args, **kwargs):
+        reads.append(1)
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(sf.SoundFile, "read", counting_read)
+
+    with pytest.raises(provenance.DecodedAudioTooLargeError):
+        provenance.audio_sha256(claimed)
+    assert reads == [], "the header check must run before any sample is decoded"
+
+
+def test_streaming_stops_at_the_ceiling_even_if_the_header_understates_it():
+    audio = _silent_flac(2.0, sample_rate=8000, channels=1)
+
+    with provenance.open_bounded(audio) as handle:
+        with pytest.raises(provenance.DecodedAudioTooLargeError):
+            for _block in provenance.read_blocks(handle, max_samples=8000):
+                pass
+
+
+def test_provenance_verify_refuses_a_decompression_bomb_with_413():
+    client, _backend = _http_harness()
+
+    response = client.post(
+        "/api/tts/provenance/verify",
+        files={"file": ("bomb.flac", _flac_claiming_huge_length(), "audio/flac")},
+    )
+
+    assert response.status_code == 413, response.text
+
+
+def test_a_long_silent_flac_reference_is_refused_before_the_backend_sees_it(monkeypatch):
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    seconds = voice_cloning.MAX_REFERENCE_DURATION_SECONDS + 60
+    bomb = _silent_flac(seconds)
+    # Compressed it passes the 25 MiB upload cap by orders of magnitude...
+    assert len(bomb) < 1024 * 1024
+    # ...decoded it is over the ceiling.
+    assert seconds * 48000 * 2 > voice_cloning.MAX_REFERENCE_DECODED_SAMPLES
+    _forbid_whole_file_decode(monkeypatch)
+
+    with pytest.raises(voice_cloning.CloneAudioError, match="too long once decoded"):
+        service.create(bomb, _consent(), created_by="creator@example.com")
+
+    assert backend.extract_calls == 0
+    assert service.list_clones(include_inactive=True) == []
+
+
+def test_a_reference_claiming_a_huge_length_is_refused(monkeypatch):
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    _forbid_whole_file_decode(monkeypatch)
+
+    with pytest.raises(voice_cloning.CloneAudioError, match="too long once decoded"):
+        service.create(_flac_claiming_huge_length(), _consent(), created_by="creator@example.com")
+
+    assert backend.extract_calls == 0
+
+
+def test_a_normal_reference_still_decodes_in_blocks(monkeypatch):
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    _forbid_whole_file_decode(monkeypatch)
+
+    descriptor = service.create(
+        _silent_flac(3.0, sample_rate=24000, channels=1),
+        _consent(),
+        created_by="creator@example.com",
+    )
+
+    assert descriptor["clone"] is True
+    assert backend.extract_calls == 1
 
 
 def test_the_manifest_registry_outlives_the_voice():

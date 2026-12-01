@@ -83,6 +83,9 @@ Refusals:
   consent `approver` is not the authenticated caller it names.
 * `413` — the reference clip is larger than 25 MB (refused while reading, not
   after buffering the whole body).
+* `422` — the reference clip decodes to more than five minutes of 48 kHz stereo
+  audio. The 25 MB cap bounds compressed bytes only, so a long silent FLAC is
+  refused from its header before any sample is decoded.
 * `503` — cloning is not configured on this instance, or the cloning engine
   could not be loaded. The engine is loaded on demand, exactly as a synthesis
   would load it, so a freshly started node can clone without a warm-up render.
@@ -153,6 +156,10 @@ curl -sS http://localhost:8765/api/tts/provenance/<audioSha256>
 samples in another container still resolves. A lossy transcode changes the
 samples and therefore does not — correctly, because it is no longer the file we
 made.
+
+A file whose decoded audio exceeds one hour of 48 kHz stereo is refused with `413`
+before it is decoded; hashing otherwise streams in bounded blocks, so a small,
+highly compressed upload cannot expand into gigabytes of PCM in memory.
 
 The manifest registry is a durable store. Its retention is deliberately **not**
 bounded by the 90-day reference ceiling: a manifest records that a *file was

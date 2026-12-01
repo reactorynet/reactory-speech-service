@@ -25,7 +25,6 @@ The six invariants are enforced here, not by configuration:
 
 from __future__ import annotations
 
-import io
 import logging
 import threading
 import time
@@ -35,7 +34,6 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 import numpy as np
-import soundfile as sf
 
 from app.config import settings
 from app.services import clone_crypto, provenance, voice_registry
@@ -66,6 +64,19 @@ CONSENT_NOTICE = (
 
 #: Prompt text for the retention exception, shown on the consent record.
 DEFAULT_RETENTION_DAYS = MAX_REFERENCE_RETENTION_DAYS
+
+#: Decoded-size ceiling for a reference clip.  The 25 MiB upload limit bounds
+#: compressed bytes only; a long silent FLAC passes it and decodes to gigabytes.
+#: Speaker conditioning uses only the first few seconds of a clip, so five
+#: minutes is generous, and the ceiling is counted in samples at the widest
+#: plausible layout (48 kHz stereo) so a header with an absurd sample rate or
+#: channel count is held to the same memory bound.
+MAX_REFERENCE_DURATION_SECONDS = 5 * 60
+MAX_REFERENCE_DECODED_SAMPLES = (
+    MAX_REFERENCE_DURATION_SECONDS
+    * provenance.MAX_DECODED_SAMPLE_RATE
+    * provenance.MAX_DECODED_CHANNELS
+)
 
 
 class CloningUnavailableError(RuntimeError):
@@ -1161,16 +1172,39 @@ def _preview_dir() -> Path | None:
 
 
 def _decode_reference(audio: bytes) -> tuple[int, int]:
-    """Return ``(sample_count, sample_rate)`` or raise a caller-facing 422."""
+    """Return ``(sample_count, sample_rate)`` or raise a caller-facing 422.
+
+    The clip is decoded in bounded blocks and never held whole.  Its decoded
+    size is checked against :data:`MAX_REFERENCE_DECODED_SAMPLES` from the
+    header *before* any sample is decoded, and again while streaming, so a
+    small, highly compressed upload cannot expand into gigabytes here or in the
+    backend's own decode of the same clip that follows.
+    """
     if not audio:
         raise CloneAudioError([], "The reference audio is empty.")
     try:
-        data, sample_rate = sf.read(io.BytesIO(audio), dtype="float32", always_2d=True)
+        with provenance.open_bounded(
+            audio, max_samples=MAX_REFERENCE_DECODED_SAMPLES
+        ) as handle:
+            sample_rate = int(handle.samplerate)
+            frames = sum(
+                int(block.shape[0])
+                for block in provenance.read_blocks(
+                    handle, dtype="float32", max_samples=MAX_REFERENCE_DECODED_SAMPLES
+                )
+            )
+    except provenance.DecodedAudioTooLargeError as exc:
+        raise CloneAudioError(
+            [],
+            "The reference audio is too long once decoded: at most "
+            f"{MAX_REFERENCE_DURATION_SECONDS} seconds of 48 kHz stereo audio "
+            f"({MAX_REFERENCE_DECODED_SAMPLES} samples) is accepted. {exc}",
+        ) from exc
     except Exception as exc:
         raise CloneAudioError(
             [], f"The reference audio could not be decoded as WAV: {exc}"
         ) from exc
-    return int(data.shape[0]), int(sample_rate)
+    return frames, sample_rate
 
 
 # ---------------------------------------------------------------------------
