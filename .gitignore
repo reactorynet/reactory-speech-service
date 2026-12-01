@@ -66,6 +66,9 @@ data/clone_approvers.json
 # Instance signing key and reference-audio encryption key. Separate files on
 # purpose: a database/backup compromise must not also expose voice clips.
 data/keys/
+# Keys an operator generated somewhere else under data/ are never committed either.
+data/**/*.pem
+data/**/*.key
 # Consent records, encrypted embeddings, the provenance manifest registry and
 # the audit log are runtime data, not source.
 data/clones/

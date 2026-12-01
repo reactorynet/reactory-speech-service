@@ -54,6 +54,34 @@ removes the capability rather than leaving it unrestricted.
 work around it. An allowlist in the repository is public and stale; a signing key in the repository
 is a compromise.
 
+## Never bake these into an image
+
+`.dockerignore` excludes the same paths (`data/keys/`, `data/clone_approvers.json`,
+`data/clones/`, plus `data/previews/` and any `*.pem` / `*.key` under `data/`), so
+`make docker-build` after running the generator does **not** copy them into an image layer:
+anyone holding an image could otherwise recover the keys, forge signatures and decrypt the
+stored embeddings. The images ship only the non-secret registries (`data/designed_voices.json`,
+`data/lexicon.json`), so a container started without anything extra simply reports cloning as
+unavailable.
+
+Provide the keys and allowlist at run time as secrets or read-only mounts, and the store as a
+persistent writable volume (it holds consent records, encrypted embeddings, the provenance
+manifest registry and the audit log, all of which must survive a redeploy):
+
+```bash
+docker run -p 8765:8765 --env-file .env \
+  -v "$PWD/data/keys:/app/data/keys:ro" \
+  -v "$PWD/data/clone_approvers.json:/app/data/clone_approvers.json:ro" \
+  -v speech-clones:/app/data/clones \
+  reactory-speech-service
+```
+
+The paths are settings, so an orchestrator's secret mount works the same way, e.g.
+`CLONE_SIGNING_KEY_PATH=/run/secrets/clone_signing_key.pem`,
+`CLONE_REFERENCE_KEY_PATH=/run/secrets/clone_reference.key`,
+`CLONE_APPROVERS_PATH=/run/secrets/clone_approvers.json` and `CLONE_STORE_DIR` pointing at the
+persistent volume. Keep the two keys in separate secrets, for the reason above.
+
 If the signing key is missing at startup the service does **not** generate one. It reports cloning
 as unavailable and carries on serving everything else. That is intentional — a key generated per
 boot would silently invalidate the provenance chain on every restart.

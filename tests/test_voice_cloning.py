@@ -12,6 +12,7 @@ exercised through the real ``ChatterboxEngine`` code path.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import threading
@@ -841,6 +842,137 @@ def test_the_provenance_endpoints_report_a_miss_with_the_safe_wording():
     )
     assert unknown_audio.status_code == 404
     assert unknown_audio.json()["status"] == "no record found"
+
+
+def _silent_flac(seconds: float, *, sample_rate: int = 48000, channels: int = 2) -> bytes:
+    """A long silent FLAC: tiny compressed, enormous decoded."""
+    buffer = io.BytesIO()
+    block = np.zeros((sample_rate * 10, channels), dtype=np.int16)
+    remaining = int(seconds * sample_rate)
+    with sf.SoundFile(
+        buffer, "w", sample_rate, channels, format="FLAC", subtype="PCM_16"
+    ) as handle:
+        while remaining > 0:
+            take = min(remaining, block.shape[0])
+            handle.write(block[:take])
+            remaining -= take
+    return buffer.getvalue()
+
+
+def _flac_claiming_huge_length() -> bytes:
+    """A valid 0.1 s FLAC whose STREAMINFO claims 2**36 - 1 frames."""
+    buffer = io.BytesIO()
+    sf.write(buffer, np.zeros(4800, dtype=np.int16), 48000, format="FLAC", subtype="PCM_16")
+    data = bytearray(buffer.getvalue())
+    assert data[:4] == b"fLaC" and data[4] & 0x7F == 0  # first block is STREAMINFO
+    # STREAMINFO starts at byte 8; total_samples is its 36 bits from bit 108.
+    data[21] |= 0x0F
+    data[22:26] = b"\xff\xff\xff\xff"
+    return bytes(data)
+
+
+def _forbid_whole_file_decode(monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("audio must be decoded in bounded blocks, never whole")
+
+    monkeypatch.setattr(sf, "read", refuse)
+
+
+def test_streamed_hash_matches_the_whole_array_digest_across_blocks(monkeypatch):
+    rng = np.random.default_rng(7)
+    stereo = rng.integers(-3000, 3000, size=(5000, 2)).astype(np.int16)
+    buffer = io.BytesIO()
+    sf.write(buffer, stereo, 24000, format="WAV", subtype="PCM_16")
+    audio = buffer.getvalue()
+    whole = hashlib.sha256(np.ascontiguousarray(stereo).tobytes()).hexdigest()
+
+    monkeypatch.setattr(provenance, "DECODE_BLOCK_SAMPLES", 999)  # many uneven blocks
+    _forbid_whole_file_decode(monkeypatch)
+
+    assert provenance.hash_pcm(audio) == (whole, 24000, 2)
+    assert provenance.audio_sha256(audio) == whole
+
+
+def test_a_header_claiming_a_huge_decoded_size_is_refused_before_decoding(monkeypatch):
+    claimed = _flac_claiming_huge_length()
+    assert len(claimed) < 4096
+    _forbid_whole_file_decode(monkeypatch)
+    reads: list[int] = []
+    real_read = sf.SoundFile.read
+
+    def counting_read(self, *args, **kwargs):
+        reads.append(1)
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(sf.SoundFile, "read", counting_read)
+
+    with pytest.raises(provenance.DecodedAudioTooLargeError):
+        provenance.audio_sha256(claimed)
+    assert reads == [], "the header check must run before any sample is decoded"
+
+
+def test_streaming_stops_at_the_ceiling_even_if_the_header_understates_it():
+    audio = _silent_flac(2.0, sample_rate=8000, channels=1)
+
+    with provenance.open_bounded(audio) as handle:
+        with pytest.raises(provenance.DecodedAudioTooLargeError):
+            for _block in provenance.read_blocks(handle, max_samples=8000):
+                pass
+
+
+def test_provenance_verify_refuses_a_decompression_bomb_with_413():
+    client, _backend = _http_harness()
+
+    response = client.post(
+        "/api/tts/provenance/verify",
+        files={"file": ("bomb.flac", _flac_claiming_huge_length(), "audio/flac")},
+    )
+
+    assert response.status_code == 413, response.text
+
+
+def test_a_long_silent_flac_reference_is_refused_before_the_backend_sees_it(monkeypatch):
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    seconds = voice_cloning.MAX_REFERENCE_DURATION_SECONDS + 60
+    bomb = _silent_flac(seconds)
+    # Compressed it passes the 25 MiB upload cap by orders of magnitude...
+    assert len(bomb) < 1024 * 1024
+    # ...decoded it is over the ceiling.
+    assert seconds * 48000 * 2 > voice_cloning.MAX_REFERENCE_DECODED_SAMPLES
+    _forbid_whole_file_decode(monkeypatch)
+
+    with pytest.raises(voice_cloning.CloneAudioError, match="too long once decoded"):
+        service.create(bomb, _consent(), created_by="creator@example.com")
+
+    assert backend.extract_calls == 0
+    assert service.list_clones(include_inactive=True) == []
+
+
+def test_a_reference_claiming_a_huge_length_is_refused(monkeypatch):
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    _forbid_whole_file_decode(monkeypatch)
+
+    with pytest.raises(voice_cloning.CloneAudioError, match="too long once decoded"):
+        service.create(_flac_claiming_huge_length(), _consent(), created_by="creator@example.com")
+
+    assert backend.extract_calls == 0
+
+
+def test_a_normal_reference_still_decodes_in_blocks(monkeypatch):
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    _forbid_whole_file_decode(monkeypatch)
+
+    descriptor = service.create(
+        _silent_flac(3.0, sample_rate=24000, channels=1),
+        _consent(),
+        created_by="creator@example.com",
+    )
+
+    assert descriptor["clone"] is True
+    assert backend.extract_calls == 1
 
 
 def test_the_manifest_registry_outlives_the_voice():
@@ -2035,6 +2167,113 @@ async def test_deleting_a_clone_evicts_its_cached_renders():
     assert outcome.cache_key not in tts.cache.lru.entries
 
 
+def _withdraw(clone_service: VoiceCloneService, voice_id: str, how: str) -> None:
+    if how == "takedown":
+        clone_service.takedown(voice_id, requested_by="gateway:takedown", reason="urgent")
+    else:
+        clone_service.delete(voice_id, requested_by="gateway:dsar", reason="erasure")
+
+
+@pytest.mark.parametrize("how", ["takedown", "delete"])
+async def test_a_withdrawal_during_cache_put_discards_the_render(how):
+    """Eviction cannot see a key that is not stored yet; finalisation must."""
+    backend = FakeCloneBackend()
+    clone_service = _make_service(backend=backend)
+    tts = _tts_service_with_chatterbox()
+    descriptor = _create(clone_service, backend)
+    voice_id = descriptor["id"]
+    real_put = tts._cache.put
+    stored: list[str] = []
+
+    async def put_racing_a_withdrawal(key, entry, **kwargs):
+        # The withdrawal completes while the store is awaiting, before the
+        # entry exists: its eviction has nothing to remove.
+        await asyncio.to_thread(_withdraw, clone_service, voice_id, how)
+        await real_put(key, entry, **kwargs)
+        stored.append(key)
+
+    tts._cache.put = put_racing_a_withdrawal  # type: ignore[method-assign]
+
+    with pytest.raises(CloneInactiveError):
+        _ = await tts.synthesize_async(CLONE_TEXT, voice=voice_id)
+
+    assert stored, "the race under test did not happen"
+    assert stored[0] not in tts.cache.lru.entries, "a withdrawn render stayed cached"
+    assert voice_id not in tts._clone_render_keys
+
+
+async def test_a_withdrawal_after_cache_put_but_before_return_fails_the_request():
+    backend = FakeCloneBackend()
+    clone_service = _make_service(backend=backend)
+    tts = _tts_service_with_chatterbox()
+    descriptor = _create(clone_service, backend)
+    voice_id = descriptor["id"]
+    real_put = tts._cache.put
+    stored: list[str] = []
+
+    async def put_then_withdraw(key, entry, **kwargs):
+        await real_put(key, entry, **kwargs)
+        stored.append(key)
+        await asyncio.to_thread(_withdraw, clone_service, voice_id, "takedown")
+
+    tts._cache.put = put_then_withdraw  # type: ignore[method-assign]
+
+    with pytest.raises(CloneInactiveError):
+        _ = await tts.synthesize_async(CLONE_TEXT, voice=voice_id)
+
+    assert stored and stored[0] not in tts.cache.lru.entries
+
+
+async def test_a_cache_hit_withdrawn_during_finalisation_is_not_served():
+    backend = FakeCloneBackend()
+    clone_service = _make_service(backend=backend)
+    tts = _tts_service_with_chatterbox()
+    descriptor = _create(clone_service, backend)
+    voice_id = descriptor["id"]
+    warm = await tts.synthesize_async(CLONE_TEXT, voice=voice_id)
+    assert warm.cache == "miss"
+    real_finish = tts._finish_clone_render
+    finished: list[bool] = []
+
+    async def finish_then_withdraw(context, audio, text):
+        # The activity re-check passes; the withdrawal lands right after it.
+        manifest = await real_finish(context, audio, text)
+        finished.append(True)
+        await asyncio.to_thread(_withdraw, clone_service, voice_id, "takedown")
+        return manifest
+
+    tts._finish_clone_render = finish_then_withdraw  # type: ignore[method-assign]
+
+    with pytest.raises(CloneInactiveError):
+        _ = await tts.synthesize_async(CLONE_TEXT, voice=voice_id)
+
+    assert finished, "the cache-hit path did not run"
+    assert warm.cache_key not in tts.cache.lru.entries
+
+
+@pytest.mark.parametrize("how", ["takedown", "delete"])
+def test_withdrawal_evicts_only_after_the_clone_is_inactive(how):
+    """Evicting first left a window to cache a render nothing would evict."""
+    backend = FakeCloneBackend()
+    clone_service = _make_service(backend=backend)
+    descriptor = _create(clone_service, backend)
+    voice_id = descriptor["id"]
+    active_at_eviction: list[bool] = []
+
+    def spy(evicted_id: str) -> int:
+        active_at_eviction.append(clone_service.is_active(evicted_id))
+        return 0
+
+    previous = voice_cloning._render_evictor
+    voice_cloning.set_clone_render_evictor(spy)
+    try:
+        _withdraw(clone_service, voice_id, how)
+    finally:
+        voice_cloning.set_clone_render_evictor(previous)
+
+    assert active_at_eviction == [False]
+
+
 def test_a_configured_principal_header_binds_the_approver(monkeypatch):
     monkeypatch.setattr(settings, "clone_principal_header", "X-Authenticated-User")
     client, _backend = _http_harness()
@@ -2115,6 +2354,50 @@ def test_manifests_are_appended_and_a_legacy_registry_is_still_read():
 
     assert service.lookup_provenance(legacy_audio)["status"] == provenance.VERIFIED_STATUS
     assert service.lookup_by_digest(first["audioSha256"])["status"] == provenance.VERIFIED_STATUS
+
+
+def test_a_legacy_manifest_filed_under_another_digest_is_not_reported_verified():
+    """The legacy registry key is unsigned; only the signed audioSha256 may index."""
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    descriptor = _create(service, backend)
+
+    signed_audio = _wav_bytes(np.full(2400, 0.6, dtype=np.float32))
+    unrelated_audio = _wav_bytes(np.full(2400, 0.7, dtype=np.float32))
+    unrelated_digest = provenance.audio_sha256(unrelated_audio)
+    legacy = provenance.build_manifest(
+        private_key=service.identity.private_key,
+        audio=signed_audio,
+        voice_id=descriptor["id"],
+        consent_id=descriptor["consent_id"],
+        instance_id=service.identity.instance_id,
+        created_at=format_timestamp(T0),
+    )
+    assert legacy["audioSha256"] != unrelated_digest
+    # An unchanged, validly signed manifest placed under an unrelated key.
+    service.store._legacy_manifests_path.write_text(
+        json.dumps({"schema_version": 1, "manifests": {unrelated_digest: legacy}}),
+        encoding="utf-8",
+    )
+    service.store.load()
+
+    assert service.store.get_manifest(unrelated_digest) is None
+    assert service.lookup_by_digest(unrelated_digest)["status"] != provenance.VERIFIED_STATUS
+    assert service.lookup_provenance(unrelated_audio)["status"] == provenance.NO_RECORD_STATUS
+
+
+def test_a_lookup_never_verifies_a_manifest_signed_for_a_different_digest():
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    descriptor = _create(service, backend)
+    _audio, manifest = _rendered_manifest(service, descriptor)
+    other_digest = "f" * 64
+    # Simulate any loader that keyed a record by something other than its digest.
+    service.store._manifests[other_digest] = dict(manifest)
+
+    result = service.lookup_by_digest(other_digest)
+
+    assert result["status"] == provenance.INVALID_SIGNATURE_STATUS
 
 
 def test_a_torn_last_manifest_line_does_not_swallow_the_next_record():

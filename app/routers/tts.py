@@ -64,6 +64,7 @@ from app.services.phonetic_converter import (
     phonetic_converter,
 )
 from app.services.inference import InferenceExecutor
+from app.services.provenance import DecodedAudioTooLargeError
 from app.services.tts_service import ENGINE_ID, SAMPLE_RATE, SynthesisOutcome
 from app.services.voice_design import VoiceDesignService, default_direction
 from app.services.voice_cloning import (
@@ -906,7 +907,11 @@ async def clone_consent(voice_id: str) -> ConsentLookupResponse:
 @router.post(
     "/provenance/verify",
     response_model=ProvenanceLookupResponse,
-    responses={404: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+    responses={
+        404: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
 )
 async def verify_provenance(
     file: UploadFile = File(..., description="The audio file to look up")
@@ -920,6 +925,10 @@ async def verify_provenance(
     audio = await _read_bounded(file, field="file")
     try:
         result = await asyncio.to_thread(get_clone_service().lookup_provenance, audio)
+    except DecodedAudioTooLargeError as exc:
+        # Small compressed upload, enormous decoded audio: refused from the
+        # header (or mid-stream) before it can exhaust memory.
+        raise HTTPException(status_code=413, detail=str(exc))
     except (ValueError, RuntimeError, OSError) as exc:
         # Only decode failures are the caller's fault. An internal error must not
         # be reported as "your file was undecodable".
