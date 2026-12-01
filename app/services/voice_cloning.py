@@ -1100,16 +1100,22 @@ class VoiceCloneService:
             raise CloneNotFoundError(f"Unknown clone '{voice_id}'.")
         requested_by, reason = _require_actor_and_reason(requested_by, reason)
         self.store.delete_artefacts(voice_id, _preview_dir())
-        _evict_renders(voice_id)
-        updated = self.store.update(
-            voice_id,
-            enabled=False,
-            takedown={
-                "at": format_timestamp(self._clock()),
-                "requestedBy": requested_by,
-                "reason": reason,
-            },
-        )
+        # Disable first, evict second: a render that passes its activity
+        # re-check after the eviction would otherwise be cached and returned
+        # with nothing left to evict it.  Eviction also bumps the clone's
+        # withdrawal generation, failing every request still in flight.
+        try:
+            updated = self.store.update(
+                voice_id,
+                enabled=False,
+                takedown={
+                    "at": format_timestamp(self._clock()),
+                    "requestedBy": requested_by,
+                    "reason": reason,
+                },
+            )
+        finally:
+            _evict_renders(voice_id)
         self.store.audit(
             "takedown",
             voiceId=voice_id,
@@ -1130,8 +1136,11 @@ class VoiceCloneService:
             raise CloneNotFoundError(f"Unknown clone '{voice_id}'.")
         requested_by, reason = _require_actor_and_reason(requested_by, reason)
         self.store.delete_artefacts(voice_id, _preview_dir())
-        _evict_renders(voice_id)
-        self.store.remove(voice_id)
+        # Remove first, evict second (see takedown).
+        try:
+            self.store.remove(voice_id)
+        finally:
+            _evict_renders(voice_id)
         self.store.audit(
             "delete",
             voiceId=voice_id,

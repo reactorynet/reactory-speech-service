@@ -201,6 +201,14 @@ class TTSService:
         #: evict them.  Clone renders never reach the disk tier, so a process
         #: restart (which empties the in-memory tier) cannot orphan any.
         self._clone_render_keys: dict[str, set[str]] = {}
+        #: Withdrawal generation per clone, bumped (under the same lock) by every
+        #: takedown or deletion.  A request snapshots it *before* authorisation
+        #: and must still see the same value once its render is cached and before
+        #: it returns: a withdrawal that lands while the request is between its
+        #: last activity check and its return is therefore always observed,
+        #: including one that runs while ``cache.put`` is awaiting and so cannot
+        #: see a key that is not yet stored.
+        self._clone_generations: dict[str, int] = {}
         self._clone_render_lock = threading.Lock()
         _voice_cloning.set_clone_render_evictor(self._evict_clone_renders)
 
@@ -425,13 +433,61 @@ class TTSService:
 
         return await asyncio.to_thread(finish)
 
-    def _remember_clone_render(self, voice_id: str, key: str) -> None:
+    def _clone_generation(self, voice_id: str) -> int:
+        """The withdrawal generation of ``voice_id`` (0 if never withdrawn)."""
         with self._clone_render_lock:
+            return self._clone_generations.get(voice_id, 0)
+
+    @staticmethod
+    def _withdrawn_in_flight(voice_id: str) -> CloneInactiveError:
+        return CloneInactiveError(
+            f"Voice '{voice_id}' was withdrawn while this request was in flight; "
+            "the render was discarded."
+        )
+
+    def _remember_clone_render(self, voice_id: str, key: str, generation: int) -> None:
+        """Track a clone render's key *before* it is stored in the cache.
+
+        Registering first means an eviction racing the store already knows the
+        key; refusing when the generation moved means a render authorised before
+        a withdrawal is never stored after it.
+        """
+        with self._clone_render_lock:
+            if self._clone_generations.get(voice_id, 0) != generation:
+                raise self._withdrawn_in_flight(voice_id)
             self._clone_render_keys.setdefault(voice_id, set()).add(key)
 
-    def _evict_clone_renders(self, voice_id: str) -> int:
-        """Drop every cached render of one clone (takedown and deletion)."""
+    def _confirm_clone_render(
+        self, voice_id: str, generation: int, key: str | None = None
+    ) -> None:
+        """Final authorisation of a clone render, immediately before it returns.
+
+        If the clone was taken down or deleted since ``generation`` was taken,
+        the render is discarded from the cache (an eviction that ran while
+        ``cache.put`` was awaiting removed nothing, because the entry was not
+        stored yet) and the request fails exactly as a withdrawn clone does.
+        """
         with self._clone_render_lock:
+            withdrawn = self._clone_generations.get(voice_id, 0) != generation
+            if withdrawn and key is not None:
+                keys = self._clone_render_keys.get(voice_id)
+                if keys is not None:
+                    keys.discard(key)
+                    if not keys:
+                        del self._clone_render_keys[voice_id]
+        if withdrawn:
+            if key is not None:
+                self._cache.discard(key)
+            raise self._withdrawn_in_flight(voice_id)
+
+    def _evict_clone_renders(self, voice_id: str) -> int:
+        """Drop every cached render of one clone (takedown and deletion).
+
+        Bumps the clone's withdrawal generation in the same critical section,
+        so every request still in flight for it fails its final authorisation.
+        """
+        with self._clone_render_lock:
+            self._clone_generations[voice_id] = self._clone_generations.get(voice_id, 0) + 1
             keys = self._clone_render_keys.pop(voice_id, set())
         for key in keys:
             self._cache.discard(key)
@@ -677,6 +733,9 @@ class TTSService:
         # Authorisation reads and verifies the signed consent record and
         # decrypts the embedding: file I/O and an Ed25519 verify, so it runs off
         # the event loop like every other per-request disk access here.
+        # Snapshot the withdrawal generation *before* authorising: a takedown
+        # that lands at any point after this is caught by the final check.
+        clone_generation = self._clone_generation(voice) if voice else 0
         clone_context = (
             await asyncio.to_thread(self._clone_context, voice) if voice else None
         )
@@ -734,6 +793,10 @@ class TTSService:
                     manifest = await self._finish_clone_render(
                         clone_context, entry.audio, text
                     )
+                    if clone_context is not None:
+                        # A hit is served only if the clone was not withdrawn
+                        # while the lookup and the re-check were awaiting.
+                        self._confirm_clone_render(clone_context.voice_id, clone_generation)
                     return SynthesisOutcome(
                         audio=entry.audio,
                         duration=entry.duration,
@@ -786,7 +849,14 @@ class TTSService:
                 # A clone render is the subject's voice.  It is kept in the
                 # in-memory tier only, never written to the disk tier, and its key
                 # is remembered so takedown and deletion can evict it: nothing
-                # rendered in a removed voice may outlive the voice at rest.
+                # rendered in a removed voice may outlive the voice at rest.  The
+                # key is registered *before* the store so an eviction racing it
+                # can see it; the final check below covers an eviction that ran
+                # while the store was still awaiting.
+                if clone_context is not None:
+                    self._remember_clone_render(
+                        clone_context.voice_id, key, clone_generation
+                    )
                 await self._cache.put(
                     key,
                     CacheEntry(
@@ -797,8 +867,8 @@ class TTSService:
                     ),
                     persist=clone_context is None,
                 )
-                if clone_context is not None:
-                    self._remember_clone_render(clone_context.voice_id, key)
+            if clone_context is not None:
+                self._confirm_clone_render(clone_context.voice_id, clone_generation, key)
             return SynthesisOutcome(
                 audio=result.audio,
                 duration=result.duration,
@@ -1018,6 +1088,7 @@ class TTSService:
         if direction is None and speed is None:
             direction = default_direction(voice)
         merged, _ = resolve_direction(speed, direction)
+        clone_generation = self._clone_generation(voice) if voice else 0
         clone_context = self._clone_context(voice)
         request = EngineRequest(
             text=text,
@@ -1077,6 +1148,8 @@ class TTSService:
                 )
             self._require_clone_still_active(clone_context)
             manifest = self._record_clone_manifest(clone_context, result.audio, text)
+            if clone_context is not None:
+                self._confirm_clone_render(clone_context.voice_id, clone_generation)
             return result.model_copy(update={"manifest": manifest})
 
         # An engine that is down outranks a language refusal: the owning engine

@@ -2167,6 +2167,113 @@ async def test_deleting_a_clone_evicts_its_cached_renders():
     assert outcome.cache_key not in tts.cache.lru.entries
 
 
+def _withdraw(clone_service: VoiceCloneService, voice_id: str, how: str) -> None:
+    if how == "takedown":
+        clone_service.takedown(voice_id, requested_by="gateway:takedown", reason="urgent")
+    else:
+        clone_service.delete(voice_id, requested_by="gateway:dsar", reason="erasure")
+
+
+@pytest.mark.parametrize("how", ["takedown", "delete"])
+async def test_a_withdrawal_during_cache_put_discards_the_render(how):
+    """Eviction cannot see a key that is not stored yet; finalisation must."""
+    backend = FakeCloneBackend()
+    clone_service = _make_service(backend=backend)
+    tts = _tts_service_with_chatterbox()
+    descriptor = _create(clone_service, backend)
+    voice_id = descriptor["id"]
+    real_put = tts._cache.put
+    stored: list[str] = []
+
+    async def put_racing_a_withdrawal(key, entry, **kwargs):
+        # The withdrawal completes while the store is awaiting, before the
+        # entry exists: its eviction has nothing to remove.
+        await asyncio.to_thread(_withdraw, clone_service, voice_id, how)
+        await real_put(key, entry, **kwargs)
+        stored.append(key)
+
+    tts._cache.put = put_racing_a_withdrawal  # type: ignore[method-assign]
+
+    with pytest.raises(CloneInactiveError):
+        _ = await tts.synthesize_async(CLONE_TEXT, voice=voice_id)
+
+    assert stored, "the race under test did not happen"
+    assert stored[0] not in tts.cache.lru.entries, "a withdrawn render stayed cached"
+    assert voice_id not in tts._clone_render_keys
+
+
+async def test_a_withdrawal_after_cache_put_but_before_return_fails_the_request():
+    backend = FakeCloneBackend()
+    clone_service = _make_service(backend=backend)
+    tts = _tts_service_with_chatterbox()
+    descriptor = _create(clone_service, backend)
+    voice_id = descriptor["id"]
+    real_put = tts._cache.put
+    stored: list[str] = []
+
+    async def put_then_withdraw(key, entry, **kwargs):
+        await real_put(key, entry, **kwargs)
+        stored.append(key)
+        await asyncio.to_thread(_withdraw, clone_service, voice_id, "takedown")
+
+    tts._cache.put = put_then_withdraw  # type: ignore[method-assign]
+
+    with pytest.raises(CloneInactiveError):
+        _ = await tts.synthesize_async(CLONE_TEXT, voice=voice_id)
+
+    assert stored and stored[0] not in tts.cache.lru.entries
+
+
+async def test_a_cache_hit_withdrawn_during_finalisation_is_not_served():
+    backend = FakeCloneBackend()
+    clone_service = _make_service(backend=backend)
+    tts = _tts_service_with_chatterbox()
+    descriptor = _create(clone_service, backend)
+    voice_id = descriptor["id"]
+    warm = await tts.synthesize_async(CLONE_TEXT, voice=voice_id)
+    assert warm.cache == "miss"
+    real_finish = tts._finish_clone_render
+    finished: list[bool] = []
+
+    async def finish_then_withdraw(context, audio, text):
+        # The activity re-check passes; the withdrawal lands right after it.
+        manifest = await real_finish(context, audio, text)
+        finished.append(True)
+        await asyncio.to_thread(_withdraw, clone_service, voice_id, "takedown")
+        return manifest
+
+    tts._finish_clone_render = finish_then_withdraw  # type: ignore[method-assign]
+
+    with pytest.raises(CloneInactiveError):
+        _ = await tts.synthesize_async(CLONE_TEXT, voice=voice_id)
+
+    assert finished, "the cache-hit path did not run"
+    assert warm.cache_key not in tts.cache.lru.entries
+
+
+@pytest.mark.parametrize("how", ["takedown", "delete"])
+def test_withdrawal_evicts_only_after_the_clone_is_inactive(how):
+    """Evicting first left a window to cache a render nothing would evict."""
+    backend = FakeCloneBackend()
+    clone_service = _make_service(backend=backend)
+    descriptor = _create(clone_service, backend)
+    voice_id = descriptor["id"]
+    active_at_eviction: list[bool] = []
+
+    def spy(evicted_id: str) -> int:
+        active_at_eviction.append(clone_service.is_active(evicted_id))
+        return 0
+
+    previous = voice_cloning._render_evictor
+    voice_cloning.set_clone_render_evictor(spy)
+    try:
+        _withdraw(clone_service, voice_id, how)
+    finally:
+        voice_cloning.set_clone_render_evictor(previous)
+
+    assert active_at_eviction == [False]
+
+
 def test_a_configured_principal_header_binds_the_approver(monkeypatch):
     monkeypatch.setattr(settings, "clone_principal_header", "X-Authenticated-User")
     client, _backend = _http_harness()
