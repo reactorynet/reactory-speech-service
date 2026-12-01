@@ -14,3 +14,22 @@ tests/
 # blow the speech-core size budget and duplicate the volume.
 models/chatterbox/
 models/chatterbox-multilingual/
+
+# Voice-cloning secrets and runtime state (ADR-0003). Both Dockerfiles run
+# `COPY data/ data/`, and scripts/generate_clone_keys.py writes into data/ by
+# default, so without these lines a build after the documented cloning setup
+# bakes the instance signing key, the reference-audio encryption key, the
+# approver allowlist and every consent record / encrypted embedding / manifest
+# into an image layer, where anyone holding the image can recover them. They
+# are provisioned at run time instead, as secrets/volumes (see
+# docs/voices/voice-cloning-operations.md). tests/test_docker_context.py guards
+# this list against Settings.
+data/keys/
+data/clone_approvers.json
+data/clones/
+# Belt and braces for keys an operator put elsewhere under data/.
+data/**/*.pem
+data/**/*.key
+# Preview WAVs are derived and regenerated on demand, and a clone's preview is
+# the subject's voice (deleted with the clone), so none belongs in an image.
+data/previews/
