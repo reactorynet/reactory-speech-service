@@ -1064,9 +1064,14 @@ class VoiceCloneService:
         if self.identity is None:
             status = "verification unavailable"
         else:
+            # A valid signature proves the manifest, not that it belongs to the
+            # digest it was looked up under: the signed ``audioSha256`` must be
+            # the requested digest too (the store already refuses mismatched
+            # keys; this keeps the guarantee if a future loader forgets).
             status = (
                 provenance.VERIFIED_STATUS
-                if provenance.verify_manifest(manifest, self.identity.public_key)
+                if manifest.get("audioSha256") == digest
+                and provenance.verify_manifest(manifest, self.identity.public_key)
                 else provenance.INVALID_SIGNATURE_STATUS
             )
         return {"status": status, "audioSha256": digest, "manifest": manifest}

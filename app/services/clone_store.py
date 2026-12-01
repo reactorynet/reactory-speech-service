@@ -279,10 +279,28 @@ class CloneStore:
             )
             return
         manifests = payload.get("manifests") if isinstance(payload, dict) else None
-        if isinstance(manifests, dict):
-            for key, value in manifests.items():
-                if isinstance(value, dict):
-                    self._manifests.setdefault(str(key), dict(value))
+        if not isinstance(manifests, dict):
+            return
+        rejected = 0
+        for key, value in manifests.items():
+            if not isinstance(value, dict):
+                continue
+            # The registry key is NOT covered by the signature; ``audioSha256``
+            # is.  Whoever can write this file could otherwise file an unchanged,
+            # validly signed manifest under an unrelated digest and have that
+            # unrelated audio look up as "verified".  Only the signed digest may
+            # index a record, so a mismatched key is refused, not re-keyed.
+            if str(value.get("audioSha256") or "") != str(key):
+                rejected += 1
+                continue
+            self._manifests.setdefault(str(key), dict(value))
+        if rejected:
+            logger.warning(
+                "Ignored %d record(s) in the legacy provenance manifest registry %s "
+                "whose key does not match the signed audioSha256.",
+                rejected,
+                self._legacy_manifests_path,
+            )
 
     # ------------------------------------------------------------------
     # Registry

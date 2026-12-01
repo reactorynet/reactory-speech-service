@@ -2117,6 +2117,50 @@ def test_manifests_are_appended_and_a_legacy_registry_is_still_read():
     assert service.lookup_by_digest(first["audioSha256"])["status"] == provenance.VERIFIED_STATUS
 
 
+def test_a_legacy_manifest_filed_under_another_digest_is_not_reported_verified():
+    """The legacy registry key is unsigned; only the signed audioSha256 may index."""
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    descriptor = _create(service, backend)
+
+    signed_audio = _wav_bytes(np.full(2400, 0.6, dtype=np.float32))
+    unrelated_audio = _wav_bytes(np.full(2400, 0.7, dtype=np.float32))
+    unrelated_digest = provenance.audio_sha256(unrelated_audio)
+    legacy = provenance.build_manifest(
+        private_key=service.identity.private_key,
+        audio=signed_audio,
+        voice_id=descriptor["id"],
+        consent_id=descriptor["consent_id"],
+        instance_id=service.identity.instance_id,
+        created_at=format_timestamp(T0),
+    )
+    assert legacy["audioSha256"] != unrelated_digest
+    # An unchanged, validly signed manifest placed under an unrelated key.
+    service.store._legacy_manifests_path.write_text(
+        json.dumps({"schema_version": 1, "manifests": {unrelated_digest: legacy}}),
+        encoding="utf-8",
+    )
+    service.store.load()
+
+    assert service.store.get_manifest(unrelated_digest) is None
+    assert service.lookup_by_digest(unrelated_digest)["status"] != provenance.VERIFIED_STATUS
+    assert service.lookup_provenance(unrelated_audio)["status"] == provenance.NO_RECORD_STATUS
+
+
+def test_a_lookup_never_verifies_a_manifest_signed_for_a_different_digest():
+    backend = FakeCloneBackend()
+    service = _make_service(backend=backend)
+    descriptor = _create(service, backend)
+    _audio, manifest = _rendered_manifest(service, descriptor)
+    other_digest = "f" * 64
+    # Simulate any loader that keyed a record by something other than its digest.
+    service.store._manifests[other_digest] = dict(manifest)
+
+    result = service.lookup_by_digest(other_digest)
+
+    assert result["status"] == provenance.INVALID_SIGNATURE_STATUS
+
+
 def test_a_torn_last_manifest_line_does_not_swallow_the_next_record():
     backend = FakeCloneBackend()
     service = _make_service(backend=backend)
