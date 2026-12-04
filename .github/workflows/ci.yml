@@ -1,3 +1,9 @@
+# Runners: jobs read the runner label from repository variables, so a mirror or
+# fork can run this workflow on its own runners. With them unset, every job runs
+# on the same GitHub-hosted runner as before.
+#   CI_RUNNER               x86_64 jobs that need no Docker (default: ubuntu-latest)
+#   CI_RUNNER_DOCKER        x86_64 jobs that build or run images (default: ubuntu-latest)
+#   CI_RUNNER_DOCKER_ARM64  every aarch64 leg (default: ubuntu-24.04-arm)
 name: CI
 
 on:
@@ -15,7 +21,7 @@ permissions:
 jobs:
   test:
     name: pytest + ruff (python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -53,12 +59,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Resolving needs no Docker, but there is one arm64 runner variable,
+          # so the aarch64 leg reads CI_RUNNER_DOCKER_ARM64 like the others.
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
             # Only the +cpu build keeps CUDA out on x86_64.
             torch: torch-2.6.0+cpu
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ${{ vars.CI_RUNNER_DOCKER_ARM64 || 'ubuntu-24.04-arm' }}
             # Either 2.6.0+cpu or plain 2.6.0: both are CPU-only on aarch64.
             torch: torch-2.6.0
     steps:
@@ -103,9 +111,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ${{ vars.CI_RUNNER_DOCKER || 'ubuntu-latest' }}
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ${{ vars.CI_RUNNER_DOCKER_ARM64 || 'ubuntu-24.04-arm' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -145,9 +153,9 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-latest
+            runner: ${{ vars.CI_RUNNER_DOCKER || 'ubuntu-latest' }}
           - arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ${{ vars.CI_RUNNER_DOCKER_ARM64 || 'ubuntu-24.04-arm' }}
     steps:
       - uses: actions/checkout@v7
 
