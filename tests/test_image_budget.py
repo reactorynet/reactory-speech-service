@@ -198,8 +198,14 @@ def test_ci_builds_each_image_on_x86_and_arm(job):
     block = _ci_job(WORKFLOW.read_text(encoding="utf-8"), job)
 
     assert "runs-on: ${{ matrix.runner }}" in block
-    assert "runner: ubuntu-latest" in block
-    assert "runner: ubuntu-24.04-arm" in block
+    # A mirror or fork may pick each leg's runner through a repository variable;
+    # with none set, the legs must still default to one x86_64 and one arm64
+    # GitHub-hosted runner.
+    for arch, label in (("x86_64", "ubuntu-latest"), ("aarch64", "ubuntu-24.04-arm")):
+        default = re.escape(label)
+        leg = (r"- arch: " + arch + r"\n\s+runner: "
+               r"(?:" + default + r"|\$\{\{ vars\.\w+ \|\| '" + default + r"' \}\})\n")
+        assert re.search(leg, block), f"{job}: no {arch} leg that defaults to {label}"
 
 
 def test_ci_builds_the_expressive_image_not_only_resolves_it():
